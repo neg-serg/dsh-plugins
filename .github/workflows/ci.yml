@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# One run per ref: a new push supersedes the previous build.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      # The plugin suites resolve `@deepseek-ai/*` from the harness, which is
+      # not on npm as separate packages. `@deepseek-ai/dsh` carries them as
+      # dependencies, so a plain install of the harness gives the plugins their
+      # peers. The version matches the harness the host runs; bump it together
+      # with packages/dsh in the host tree.
+      - name: Install the harness peers
+        run: |
+          set -eu
+          mkdir -p /tmp/peers
+          cd /tmp/peers
+          npm init -y > /dev/null
+          npm install @deepseek-ai/dsh@0.2.0-rc.2
+          mkdir -p "$GITHUB_WORKSPACE/node_modules"
+          ln -s /tmp/peers/node_modules/@deepseek-ai "$GITHUB_WORKSPACE/node_modules/@deepseek-ai"
+
+      - name: Plugin suites
+        run: bash scripts/test.sh
+
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      # Builds every plugin through the bundle and runs the peer-free suites.
+      - name: Nix flake
+        run: nix flake check -L
+
+      - name: Build the bundle
+        run: nix build .#default
