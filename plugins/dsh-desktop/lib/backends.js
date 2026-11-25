@@ -31,9 +31,17 @@ const which = (bin) => ["/run/current-system/sw/bin/" + bin, "/usr/bin/" + bin, 
 /* ── 1. native layer ─────────────────────────────────────────────────── */
 
 export const nativeDoctor = async () => {
+  // Presence, not a zero exit code: `wtype -h` answers "Missing argument to -h"
+  // and exits 1, so treating any failure as "absent" reported an installed wtype
+  // as missing. Only ENOENT means the candidate is not there.
   const probe = async (bin, args) => {
     for (const p of which(bin)) {
-      try { await run(p, args ?? [], { timeout: 3000 }); return "ok"; } catch { /* next */ }
+      try {
+        await run(p, args ?? [], { timeout: 3000 });
+        return "ok";
+      } catch (error) {
+        if (!String(error?.message ?? error).includes("ENOENT")) return "ok";
+      }
     }
     return "missing";
   };

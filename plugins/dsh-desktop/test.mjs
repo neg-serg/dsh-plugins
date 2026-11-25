@@ -5,6 +5,8 @@
  *   --live  also runs mutating-free live checks (windows/focused/screenshot,
  *           CUL doctor). Never clicks/types/moves on its own.
  */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { apply } from "./lib/index.js";
 import {
   nativeDoctor, nativeWindows, nativeFocused, nativeScreenshot,
@@ -42,11 +44,19 @@ async function execThrows(action, args) {
   ok(await execThrows("focus", {}), "focus without address throws");
   ok(await execThrows("set_value", { selector: "x" }), "set_value without value throws");
 
-  // 3. native doctor (no daemons)
+  // 3. native doctor (no daemons). Each probe reports "ok" exactly when the
+  // binary is reachable, so the assertion is a property of the probe, not of the
+  // runner: CI has no Hyprland and must still pass, while a present binary that
+  // fails its probe is still a failure.
   const d = await nativeDoctor();
-  ok(d.hyprctl === "ok", "hyprctl available");
-  ok(typeof d.grim === "string", "grim probed");
-  ok(typeof d.wtype === "string", "wtype probed");
+  const onPath = (bin) =>
+    ["/run/current-system/sw/bin", "/usr/bin", ...(process.env.PATH ?? "").split(":")]
+      .filter(Boolean)
+      .some((dir) => existsSync(join(dir, bin)));
+  for (const bin of ["hyprctl", "grim", "wtype"]) {
+    if (onPath(bin)) ok(d[bin] === "ok", `${bin} present in PATH → ok`);
+    else ok(d[bin] === "missing", `${bin} absent from PATH → missing`);
+  }
 
   const live = process.argv.includes("--live");
   if (live) {
