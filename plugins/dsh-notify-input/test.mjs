@@ -143,11 +143,11 @@ eq(envAllows({ VITEST: "1" }), false, "VITEST=1");
 eq(envAllows({ CI: "true" }), false, "CI=true");
 
 console.log("copy");
-eq(approvalNotice(APPROVAL).title, "dsh · Нужно подтверждение", "approval title");
+eq(approvalNotice(APPROVAL).title, "dsh · Confirmation needed", "approval title");
 eq(approvalNotice(APPROVAL).body, "bash — rm -rf build", "approval body carries tool and reason");
 eq(approvalNotice({ toolName: "bash" }).body, "bash", "approval body without reason");
 eq(approvalNotice({ reason: "why" }), null, "approval without tool name is dropped");
-eq(questionNotice(QUESTION).title, "dsh · Агент ждёт ответа", "question title");
+eq(questionNotice(QUESTION).title, "dsh · The agent awaits an answer", "question title");
 eq(questionNotice(QUESTION).body, "Какой пресет применить?", "question body");
 eq(questionNotice({ questions: [{ id: "q", header: "Только заголовок" }] }).body, "Только заголовок", "header fallback");
 eq(questionNotice({ questions: [] }), null, "empty question list is dropped");
@@ -187,7 +187,7 @@ await withEnv(KITTY_ENV, async () => {
   eq(h.writes.length, 0, "nothing before the grace elapses");
   await sleep(40);
   eq(h.writes.length, 1, "one notification while the card is up");
-  ok(h.writes[0].includes("Нужно подтверждение"), "title reaches the terminal");
+  ok(h.writes[0].includes("Confirmation needed"), "title reaches the terminal");
   ok(h.writes[0].includes("bash — rm -rf build"), "body reaches the terminal");
   ok(h.writes[0].startsWith("\u001b]99;;"), "kitty protocol is used");
   settle("allowed-once");
@@ -209,7 +209,7 @@ await withEnv(KITTY_ENV, async () => {
   h.listeners["user-questions/request"].listener(QUESTION, () => new Promise(() => {}));
   await sleep(60);
   eq(h.writes.length, 1, "unanswered question notifies");
-  ok(h.writes[0].includes("Агент ждёт ответа"), "question title reaches the terminal");
+  ok(h.writes[0].includes("The agent awaits an answer"), "question title reaches the terminal");
   ok(h.writes[0].includes("Какой пресет применить?"), "question text reaches the terminal");
   h.disposeAll();
 });

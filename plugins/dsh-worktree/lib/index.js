@@ -117,7 +117,7 @@ export function apply(ctx) {
       } catch (error) {
         return {
           kind: 'error',
-          text: `dsh-worktree returned no result (timeout ${TIMEOUT_MS / 1000}s или сбой провайдера): ${
+          text: `dsh-worktree returned no result (timeout ${TIMEOUT_MS / 1000}s or a provider failure): ${
             error instanceof Error ? error.message : String(error)
           }`,
         }

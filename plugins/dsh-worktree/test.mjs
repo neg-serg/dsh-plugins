@@ -143,7 +143,7 @@ ok(inject.includes("commands") && inject.includes("subprocess"), "injects comman
 {
   const { handler } = harness({ exitCode: 0 });
   const r = await call(handler, "prune", undefined);
-  ok(r.kind === "success" && r.text === "готово", "exit 0 with no output → a short confirmation");
+  ok(r.kind === "success" && r.text === "done", "exit 0 with no output → a short confirmation");
 }
 {
   const { handler } = harness({ exitCode: 2, stderr: "dsh-worktree: already exists" });

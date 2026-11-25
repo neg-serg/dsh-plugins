@@ -139,7 +139,7 @@ export function apply(ctx, config) {
       ' The current task looks like the skill «' + matched.name + '». ' +
       'MANDATORY: if the task really is covered by this skill — first call the `skill` tool with the name «' + matched.name + '», ' +
       'then get to work. If the work is repetitive or broad and not covered by a skill — delegate via `subagent` ' +
-      '(см. .agent/workflows/delegate-task.md: TASK/EXPECTED OUTCOME/MUST DO/MUST NOT DO/CONTEXT).' +
+      '(see .agent/workflows/delegate-task.md: TASK/EXPECTED OUTCOME/MUST DO/MUST NOT DO/CONTEXT).' +
       ' ' + REMINDER_CLOSE
 
     return {

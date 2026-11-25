@@ -86,28 +86,23 @@ $ bash scripts/test.sh
 ```
 
 The suites import `@deepseek-ai/*` peers from the harness, so they need those
-packages resolvable from the repository root. The CI installs them from npm;
-locally the same effect comes from pointing `node_modules/@deepseek-ai` at a dsh
-install:
+packages resolvable from the repository root. ESM ignores `NODE_PATH`, so the
+link has to be `node_modules/@deepseek-ai`. `scripts/peers.sh` creates it from
+the harness the host runs — it follows the `dsh` wrapper to the real package and
+needs no network; CI installs the same peers from npm. `scripts/test.sh` calls
+the script when the link is missing.
 
 ```console
-$ dsh_store=$(dirname "$(dirname "$(readlink -f "$(command -v dsh)")")")
-$ mkdir -p node_modules
-$ ln -sfn "$dsh_store"/lib/node_modules/@deepseek-ai/dsh/node_modules/@deepseek-ai node_modules/@deepseek-ai
+$ bash scripts/test.sh     # every suite, bootstrapping the peers if needed
+$ bash scripts/peers.sh    # only (re)create the link
 ```
 
-`scripts/test.sh` runs the green set and names the suites it does not gate.
-Three of them fail on the extraction baseline (2026-11-25) with assertions that
-are stale or describe unimplemented behaviour, not with missing peers:
-
-| suite | failing assertions |
-| --- | --- |
-| `dsh-notify-input` | 4 — the configured notification titles (`"dsh · Confirmation needed"`, `"dsh · The agent awaits an answer"`) never reach the terminal |
-| `dsh-plan-format-validator` | 2 — the rejection reason does not name the heading or the sections |
-| `dsh-worktree` | 1 — a silent success prints no confirmation |
-
-They are listed here so the gap is visible instead of silently skipped; fixing
-them is follow-up work in this repository.
+All suites are gated. The three that were red in the first import had stale
+assertions, not missing code: an October translation pass moved the plugin text
+to English and left the expectations in Russian. The notification titles are
+`dsh · Confirmation needed` and `dsh · The agent awaits an answer`, `/worktree`
+confirms a silent success with `done`, and the plan validator's reason names
+`heading` / `sections`.
 
 `nix flake check` is the packaging gate: it builds every plugin through the
 `bundle`, and runs the suites that need no harness install (`dsh-diff`,

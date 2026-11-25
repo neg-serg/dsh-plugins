@@ -17,11 +17,11 @@ const noSections = "# Рефакторинг x\nпросто текст без �
   // 2. bare text → deny (no heading)
   const d2 = await listeners["tools/pre-execute"]({ name: "exit_plan_mode", arguments: { plan: barePlan } }, nextAllow);
   ok(d2.kind === "deny", "bare plan denied");
-  ok((d2.reason ?? "").includes("заголовок"), "reason names heading");
+  ok((d2.reason ?? "").includes("heading"), "reason names heading");
   // 3. heading but no sections → deny
   const d3 = await listeners["tools/pre-execute"]({ name: "exit_plan_mode", arguments: { plan: noSections } }, nextAllow);
   ok(d3.kind === "deny", "no-sections plan denied");
-  ok((d3.reason ?? "").includes("секции"), "reason names sections");
+  ok((d3.reason ?? "").includes("sections"), "reason names sections");
   // 4. empty plan → deny
   const d4 = await listeners["tools/pre-execute"]({ name: "exit_plan_mode", arguments: { plan: "" } }, nextAllow);
   ok(d4.kind === "deny", "empty plan denied");
