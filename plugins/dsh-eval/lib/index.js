@@ -9,7 +9,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
@@ -39,16 +39,44 @@ function resolveBun() {
   return 'bun' // rely on PATH
 }
 
-function spawnKernel(type, cwd) {
-  if (type === 'python') {
-    return spawn('python3', [kernelScript('kernel.py')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: cwd })
+function isDir(path) {
+  if (typeof path !== 'string' || path.length === 0) return false
+  try {
+    return statSync(path).isDirectory()
+  } catch (e) {
+    return false
   }
-  return spawn(resolveBun(), ['run', kernelScript('kernel.js')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: cwd })
+}
+
+// The session header can outlive its directory (the checkout was moved or
+// deleted while the session stayed open). spawn(..., { cwd }) then fails with
+// ENOENT naming the executable, and an unhandled child 'error' event kills the
+// whole TUI. Fall back to a directory that still exists.
+function fallbackCwd() {
+  const home = process.env.HOME
+  if (isDir(home)) return home
+  try {
+    const cwd = process.cwd()
+    if (isDir(cwd)) return cwd
+  } catch (e) { /* the process cwd itself may be gone */ }
+  return '/tmp'
+}
+
+function resolveCwd(cwd) {
+  return isDir(cwd) ? cwd : fallbackCwd()
+}
+
+function spawnKernel(type, cwd) {
+  const safeCwd = resolveCwd(cwd)
+  if (type === 'python') {
+    return spawn('python3', [kernelScript('kernel.py')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: safeCwd })
+  }
+  return spawn(resolveBun(), ['run', kernelScript('kernel.js')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: safeCwd })
 }
 
 function sessionCwd(exec) {
   const header = exec && exec.agent && exec.agent.session && exec.agent.session.header
-  return (header && header.cwd) || process.cwd()
+  return resolveCwd(header && header.cwd)
 }
 
 function sessionId(exec) {
@@ -97,11 +125,22 @@ function ensureKernel(type, cwd, sid) {
       k.buf += String(d)
       drain(k)
     })
+    proc.on('error', function (err) {
+      const e = new Error('eval kernel failed: ' + String((err && err.message) || err))
+      k.pending.forEach(function (p) { p.reject(e) })
+      k.pending.clear()
+      if (KERNELS.get(sid) === k) KERNELS.delete(sid)
+    })
+    if (proc.stdin) {
+      // EPIPE on a kernel that died between calls is reported through the
+      // process error/exit paths; without a listener it is an unhandled event.
+      proc.stdin.on('error', function () { /* handled by pending rejection */ })
+    }
     proc.on('exit', function () {
       const err = new Error('eval kernel exited (state lost); next call restarts it')
       k.pending.forEach(function (p) { p.reject(err) })
       k.pending.clear()
-      KERNELS.delete(sid)
+      if (KERNELS.get(sid) === k) KERNELS.delete(sid)
     })
     KERNELS.set(sid, k)
   }
