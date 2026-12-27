@@ -258,5 +258,40 @@ const exec = { agent: { session: { header: { cwd: "/repo" } } }, signal: undefin
   ok(r.kind === "error" && r.text.includes("boom"), "a git failure becomes a command error");
 }
 
+// ── option injection via ref is refused before spawning git ─────────────────
+{
+  const target = '/tmp/dsh-diff-pwn-' + process.pid;
+  const { tool, spawns } = harness();
+  let err = '';
+  try {
+    await tool.execute({ ref: `--output=${target}` }, exec);
+  } catch (error) {
+    err = String(error.message);
+  }
+  ok(err.includes('must be a revision'), `ref with --output flag is rejected (${err})`);
+  ok(spawns.length === 0, 'git is never spawned for a leading-dash ref');
+}
+{
+  const { tool, spawns } = harness();
+  let err = '';
+  try {
+    await tool.execute({ ref: '-o' }, exec);
+  } catch (error) {
+    err = String(error.message);
+  }
+  ok(err.includes('must be a revision') && spawns.length === 0, 'short option ref (-o) is also rejected');
+}
+{
+  const { tool, spawns } = harness();
+  await tool.execute({ ref: 'HEAD~1' }, exec);
+  ok(spawns.length === 2 && spawns[0].argv.includes('HEAD~1') && spawns[1].argv.includes('status'), 'normal revision refs still run diff and untracked status');
+}
+{
+  const { command, spawns } = harness();
+  const r = await command.handler({ rawInput: '--ref --output=/tmp/dsh-diff-cmd-pwn', agent: exec.agent });
+  ok(r.kind === 'error' && r.text.includes('must be a revision'), '/diff --ref with an option returns a clean command error');
+  ok(spawns.length === 0, '/diff does not spawn git on an option-like ref');
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail === 0 ? 0 : 1);

@@ -183,6 +183,12 @@ async function untrackedFiles(ctx, cwd, signal) {
  * command so both surfaces always agree.
  */
 async function collect(ctx, cwd, args, signal) {
+  const ref = args?.staged !== true && typeof args?.ref === 'string' && args.ref !== '' ? args.ref : null
+  // argv goes straight to git: a leading '-' would be parsed as an option such
+  // as `--output=...` (writing files outside the repo). Refuse options as refs.
+  if (ref !== null && ref.startsWith('-')) {
+    throw new Error(`show_diff: ref must be a revision, not a git option: ${JSON.stringify(ref)}`)
+  }
   const target = resolveTarget(args)
   const argv = [...target.args, '--no-color', '--no-ext-diff']
   if (typeof args?.path === 'string' && args.path !== '') argv.push('--', args.path)
