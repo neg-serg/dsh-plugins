@@ -93,6 +93,19 @@ async function execThrows(action, args) {
     console.log("  (skip live checks; rerun with --live)");
   }
 
+  // Pure unit check: screenshot path is always absolute before reaching grim argv
+  // (leading '-' never interpreted as CLI option); numeric region geometry.
+  {
+    const calls = [];
+    const fakeRun = async (bin, argv) => { calls.push({ bin, argv }); return "ok"; };
+    const r1 = await nativeScreenshot({ path: "-o" }, "/tmp/dsh-shot-base", fakeRun);
+    ok(r1.path === "/tmp/dsh-shot-base/-o" && calls[0].argv[0] === "/tmp/dsh-shot-base/-o", "leading-dash screenshot path is anchored absolute, never an option");
+    const r2 = await nativeScreenshot({ window: { x: "10", y: "20", w: "30", h: "40" } }, "/tmp/dsh-shot-base", fakeRun);
+    ok(r2.path.startsWith("/tmp/dsh-shot-base/dsh-shot-") && calls[1].argv[0] === "-g" && calls[1].argv[1] === "10,20 30x40", "window region geometry is numeric and path stays last argv item");
+    const r3 = await nativeScreenshot({ path: "/tmp/explicit.png" }, "/tmp/other", fakeRun);
+    ok(r3.path === "/tmp/explicit.png", "explicit absolute path is preserved unchanged");
+  }
+
   console.log("\n" + pass + " passed, " + fail + " failed");
   process.exit(fail === 0 ? 0 : 1);
 })();

@@ -18,6 +18,7 @@
  */
 
 import { execFile } from "node:child_process";
+import { resolve } from "node:path";
 
 const run = (bin, args, opts = {}) =>
   new Promise((resolve, reject) => {
@@ -84,15 +85,18 @@ export const nativeFocused = async () => {
   };
 };
 
-export const nativeScreenshot = async (args = {}, tmpDir = "/tmp") => {
-  const path = args.path ?? tmpDir + "/dsh-shot-" + Date.now() + ".png";
+export const nativeScreenshot = async (args = {}, tmpDir = "/tmp", runFn = run) => {
+  // Anchor output to an absolute path: an absolute path starts with '/', so it
+  // can never be parsed by grim (or any argv CLI) as an option flag, and return
+  // the exact path grim wrote to. runFn is injectable for unit tests.
+  const path = resolve(String(tmpDir), String(args.path ?? "dsh-shot-" + Date.now() + ".png"));
   const target = args.window; // {address, w, h} from windows()
   if (target && target.w && target.h) {
-    // region capture via grim -g "x,y wxh"
-    const g = target.x + "," + target.y + " " + target.w + "x" + target.h;
-    await run("/run/current-system/sw/bin/grim", ["-g", g, path], { timeout: 10000 });
+    // region capture via grim -g "x,y wxh" (numeric geometry only)
+    const g = Number(target.x) + "," + Number(target.y) + " " + Number(target.w) + "x" + Number(target.h);
+    await runFn("/run/current-system/sw/bin/grim", ["-g", g, path], { timeout: 10000 });
   } else {
-    await run("/run/current-system/sw/bin/grim", [path], { timeout: 10000 });
+    await runFn("/run/current-system/sw/bin/grim", [path], { timeout: 10000 });
   }
   return { path, full: !target };
 };
