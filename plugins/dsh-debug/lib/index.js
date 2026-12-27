@@ -7,12 +7,11 @@
  * speak JSON-RPC with Content-Length framing, and expose launch/attach/
  * breakpoints/stepping/inspection/evaluate/terminate actions to the model.
  *
- * v1: read-only inspection plus exec actions on the same trust level as the
- * bash tool (no separate approval gate yet). Adapters auto-selected by file
- * extension; explicit `adapter` param overrides.
+ * Adapter and debuggee run under ctx.sandbox.confine + ctx.subprocess (scrubbed
+ * env); code/attach actions (launch/attach/evaluate/custom_request) ask ctx.approval.
+ * Adapters auto-selected by file extension; explicit `adapter` param overrides.
  */
 
-import { spawn } from 'node:child_process'
 import { connect as netConnect } from 'node:net'
 import { extname, join, dirname, basename } from 'node:path'
 import { existsSync } from 'node:fs'
@@ -20,7 +19,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'dsh-debug'
 
-export const inject = ['tools']
+export const inject = ['tools', 'subprocess']
 
 const CRLF = String.fromCharCode(13) + String.fromCharCode(10)
 
@@ -93,19 +92,93 @@ const READONLY_ACTIONS = new Set([
   'loaded_sources', 'modules',
 ])
 
+// Actions that spawn/attach a target or can execute code in it: gated by ctx.approval.
+const APPROVAL_ACTIONS = new Set(['launch', 'attach', 'evaluate', 'custom_request'])
+
+function sandboxPolicyFor(ctx, exec) {
+  const sp = ctx.get?.('sandboxPolicy') ?? ctx.sandboxPolicy
+  if (sp && typeof sp.resolve === 'function') {
+    return sp.resolve(exec?.agent ? { session: exec.agent.session } : {})
+  }
+  return { mode: 'workspace-write', workspaceRoot: sessionCwd(exec) }
+}
+
+/**
+ * Spawn a DAP adapter via ctx.subprocess (scrubbed env) and ctx.sandbox.confine
+ * under the session file policy. Landlock/namespace confinement is inherited by
+ * the debuggee the adapter launches, so debuggee file writes stay in-sandbox too.
+ * Returns a ChildProcess-like facade over the managed SubprocessHandle.
+ */
+export async function spawnAdapterProcess(ctx, command, args, socketPort, cwd, policy, signal) {
+  let bin = command
+  if (typeof ctx.subprocess.resolveExecutable === 'function') {
+    try { bin = await ctx.subprocess.resolveExecutable(command) } catch (e) { /* provider PATH fallback */ }
+  }
+  const baseArgv = [bin, ...args]
+  let argv = baseArgv
+  if (policy.mode !== 'danger-full-access') {
+    const sandbox = ctx.get?.('sandbox') ?? ctx.sandbox
+    if (!sandbox || typeof sandbox.confine !== 'function') {
+      throw new Error('debug: sandbox service unavailable for confined mode "' + policy.mode + '"')
+    }
+    const confined = await sandbox.confine(baseArgv, { ...policy, mode: policy.mode }, signal)
+    argv = confined.argv
+  }
+  const handle = ctx.subprocess.spawn({
+    argv,
+    cwd,
+    stdio: {
+      stdin: socketPort ? 'ignore' : 'pipe',
+      stdout: 'pipe',
+      stderr: 'pipe',
+    },
+    graceMs: 5000,
+    signal,
+  })
+
+  const exitListeners = []
+  const errorListeners = []
+  const facade = {
+    stdin: handle.stdin,
+    stdout: handle.stdout,
+    stderr: handle.stderr,
+    lastError: '',
+    kill() { try { handle.terminate() } catch (e) { /* ignore */ } },
+    on(event, fn) {
+      if (event === 'exit') exitListeners.push(fn)
+      else if (event === 'error') errorListeners.push(fn)
+    },
+  }
+  // Socket mode ignores stdout content, but the pipe must be drained so the
+  // adapter never blocks on a full stdout buffer.
+  if (socketPort && handle.stdout) handle.stdout.resume()
+
+  handle.done.then(
+    function (outcome) {
+      const code = outcome && outcome.exitCode !== undefined ? outcome.exitCode : null
+      for (const fn of exitListeners.splice(0)) fn(code)
+    },
+    function (err) {
+      facade.lastError = String((err && err.message) || err)
+      for (const fn of errorListeners.splice(0)) fn(err)
+      for (const fn of exitListeners.splice(0)) fn(null)
+    },
+  )
+  return facade
+}
+
 /** Minimal DAP client (stdio or socket transport) with Content-Length framing. */
 class DapClient {
-  constructor(command, args, socketPort) {
+  constructor(proc, socketPort) {
+    this.proc = proc
     this.socket = null
     this.ready = null
     this.lastError = ''
     const self = this
     if (socketPort) {
-      // Socket mode: spawn the adapter (it listens), then connect with retry.
-      this.proc = spawn(command, args, { stdio: ['ignore', 'ignore', 'pipe'] })
+      // Socket mode: adapter process is already spawned and listening to start.
       this.ready = this._connectWithRetry(socketPort, 15, 200)
-    } else {
-      this.proc = spawn(command, args, { stdio: ['pipe', 'pipe', 'pipe'] })
+    } else if (this.proc.stdout) {
       this.proc.stdout.on('data', function (d) { self._onData(d) })
     }
     this.buf = Buffer.alloc(0)
@@ -113,11 +186,13 @@ class DapClient {
     this.pending = new Map()
     this.onEvent = null
     if (this.proc) {
-      this.proc.stderr.on('data', function (d) {
-        self.lastError = String(d).slice(0, 400)
-      })
+      if (this.proc.stderr) {
+        this.proc.stderr.on('data', function (d) {
+          self.lastError = String(d).slice(0, 400)
+        })
+      }
       this.proc.on('exit', function () {
-        const err = new Error('debug adapter exited: ' + self.lastError)
+        const err = new Error('debug adapter exited: ' + (self.lastError || self.proc.lastError || 'process exited'))
         self.pending.forEach(function (p) { p.reject(err) })
         self.pending.clear()
       })
@@ -221,7 +296,7 @@ class DapClient {
   }
 
   close() {
-    try { if (this.socket) this.socket.destroy(); else this.proc.stdin.end() } catch (e) { /* ignore */ }
+    try { if (this.socket) this.socket.destroy(); else if (this.proc.stdin) this.proc.stdin.end() } catch (e) { /* ignore */ }
     try { this.proc.kill('SIGTERM') } catch (e) { /* ignore */ }
   }
 }
@@ -244,7 +319,7 @@ function selectAdapter(program, override) {
   return 'gdb'
 }
 
-async function openSession(params, exec) {
+async function openSession(ctx, params, exec) {
   if (active) throw new Error('debug: a session is already active; terminate it first (action: terminate)')
   const program = params.program
   if (!program) throw new Error('debug: program is required for launch')
@@ -253,7 +328,9 @@ async function openSession(params, exec) {
   if (!existsSync(resolved)) throw new Error('debug: program does not exist: ' + resolved)
   const adapterId = selectAdapter(resolved, params.adapter)
   const adapter = ADAPTERS[adapterId]
-  const client = new DapClient(resolveCommand(adapter.command), adapter.args, adapter.socketPort)
+  const policy = sandboxPolicyFor(ctx, exec)
+  const proc = await spawnAdapterProcess(ctx, resolveCommand(adapter.command), adapter.args, adapter.socketPort, cwd, policy, exec?.signal)
+  const client = new DapClient(proc, adapter.socketPort)
   try {
     await initializeClient(client, adapterId)
     // Pre-set breakpoints BEFORE launch (required by js-debug for binding).
@@ -286,7 +363,7 @@ async function openSession(params, exec) {
   return active
 }
 
-async function openAttach(params, exec) {
+async function openAttach(ctx, params, exec) {
   if (active) throw new Error('debug: a session is already active; terminate it first (action: terminate)')
   const pid = params.pid
   const host = params.host || '127.0.0.1'
@@ -298,7 +375,10 @@ async function openAttach(params, exec) {
   const adapterId = port !== undefined ? 'debugpy' : (params.adapter || 'gdb')
   const adapter = ADAPTERS[adapterId]
   if (!adapter) throw new Error('debug: unknown adapter ' + adapterId)
-  const client = new DapClient(resolveCommand(adapter.command), adapter.args, adapter.socketPort)
+  const cwd = sessionCwd(exec)
+  const policy = sandboxPolicyFor(ctx, exec)
+  const proc = await spawnAdapterProcess(ctx, resolveCommand(adapter.command), adapter.args, adapter.socketPort, cwd, policy, exec?.signal)
+  const client = new DapClient(proc, adapter.socketPort)
   try {
     await initializeClient(client, adapterId)
     const attachArgs = { request: 'attach' }
@@ -359,12 +439,12 @@ const ACTIONS = {
     if (!active) return { sessions: [] }
     return { sessions: [{ adapter: active.adapterId, program: active.program }] }
   },
-  launch: async function (params, exec) {
-    const s = await openSession(params, exec)
+  launch: async function (params, exec, ctx) {
+    const s = await openSession(ctx, params, exec)
     return { ok: true, adapter: s.adapterId, program: s.program }
   },
-  attach: async function (params, exec) {
-    const s = await openAttach(params, exec)
+  attach: async function (params, exec, ctx) {
+    const s = await openAttach(ctx, params, exec)
     return { ok: true, adapter: s.adapterId, target: s.program }
   },
   terminate: async function () {
@@ -494,7 +574,29 @@ const ACTIONS = {
   },
 }
 
-function debugTool() {
+async function approveDangerousAction(ctx, args, exec) {
+  if (!APPROVAL_ACTIONS.has(args.action)) return
+  const approval = ctx.get?.('approval') ?? ctx.approval
+  if (!approval || typeof approval.request !== 'function' || !exec?.agent) {
+    throw new Error('debug: action "' + args.action + '" requires approval, but no approval service or calling agent is available')
+  }
+  const reason = 'debug ' + args.action
+    + (args.program ? ': ' + String(args.program) : '')
+    + (args.pid !== undefined ? ' pid=' + String(args.pid) : '')
+    + (args.expression ? ' expr=' + String(args.expression).slice(0, 120) : '')
+  const outcome = await approval.request({
+    agent: exec.agent,
+    toolName: 'debug',
+    callId: exec.callId,
+    signal: exec?.signal,
+    reason,
+  })
+  if (outcome !== 'allowed-once') {
+    throw new Error('debug: action "' + args.action + '" not approved (' + String(outcome) + ')')
+  }
+}
+
+function debugTool(ctx) {
   const actionNames = Object.keys(ACTIONS)
   const actionEnum = actionNames.slice()
   return defineTool({
@@ -505,6 +607,8 @@ function debugTool() {
       'scopes (scope_id), variables (variable_ref) -> evaluate (expression, frame_id) -> terminate. ' +
       'Adapters auto-selected by extension: gdb (c/cpp/rust), lldb-dap, dlv (go), debugpy (python), ' +
       'js-debug-adapter (js/ts; needs nixpkgs vscode-js-debug). attach: pid (gdb) or host+port (debugpy). ' +
+      'Adapter and debuggee run sandbox-confined under the session file policy. ' +
+      'Actions launch, attach, evaluate and custom_request ask user approval. ' +
       'Read-only actions: ' + READONLY_ACTIONS.size + ' of the ' + actionNames.length + ' actions need no execution.',
     parameters: {
       action: { type: 'string', required: true, description: 'One of: ' + actionEnum.join(', ') },
@@ -538,13 +642,14 @@ function debugTool() {
     async execute(args, exec) {
       const action = ACTIONS[args.action]
       if (!action) throw new Error('debug: unknown action ' + args.action)
-      return await action(args, exec)
+      await approveDangerousAction(ctx, args, exec)
+      return await action(args, exec, ctx)
     },
   })
 }
 
 export function apply(ctx) {
-  ctx.tools.register(debugTool())
+  ctx.tools.register(debugTool(ctx))
   ctx.effect(function () {
     return function () {
       if (active) {
