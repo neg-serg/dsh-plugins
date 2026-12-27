@@ -1,29 +1,18 @@
 /**
  * dsh-model-hotkeys: Ctrl+Alt+<digit> switches the live model.
  *
- * The shortcut seam (`ctx.tuiShortcuts`) is public. The live channel is not:
- * the TUI keeps it in a host-internal WeakMap, so this plugin loads the
- * registry lazily from the installed bundle. The import is deliberately
- * dynamic and pre-warmed with a catch: if a TUI upgrade moves the internal
- * path (or the harness stops resolving `@deepseek-ai/cordis` for it), the
- * hotkeys go dead but the TUI still boots. After an upgrade check that
- * `<pkg>/lib/types/adapter/channel/host-registry.js` exists and that the
- * channel still exposes `listModels()` / `switchModel()`.
- *
- * Routes are resolved by model id, so the local `llama-swap` provider and
- * `deepseek-official` both work without hardcoding a provider id. The free
- * key-gated routes (`gemini`, `pollinations`) resolve the same way.
+ * Uses the public shortcut seam (`ctx.tuiShortcuts`), provider/model catalog
+ * (`ctx.llm`) and per-agent model selection (`agent.model.select`), which
+ * persists a `model/selection` event on the target session. Routes are resolved
+ * by model id across every provider that lists the model, so local `llama-swap`
+ * and `deepseek-official` both work without hardcoding a provider id.
  */
-
-/** The only unsupported dependency: the host-internal Channel registry. */
-const REGISTRY =
-  '../../@deepseek-harness-tui/dsh-tui/lib/types/adapter/channel/host-registry.js'
 
 /** Cordis plugin name — must match the patch row / package name. */
 export const name = 'dsh-model-hotkeys'
 
-/** The TUI mounts the shortcut registry; without it the plugin has no seam. */
-export const inject = ['tuiShortcuts']
+/** Shortcut registry, provider model catalogs and the live agent registry. */
+export const inject = ['tuiShortcuts', 'llm', 'agents']
 
 /** [digit, model id shown in /model, label used by shortcut list()] */
 export const ROUTES = [
@@ -39,46 +28,40 @@ export const ROUTES = [
   ['9', 'gemini-3.5-flash', 'Gemini 3.5 Flash (free)'],
 ]
 
-let registryPromise
-
-/** Load the internal registry once; callers catch, so a miss is not fatal. */
-export function loadRegistry() {
-  registryPromise ??= import(REGISTRY)
-  return registryPromise
-}
-
 /**
- * Resolve the model id across every provider and switch to it.
+ * Find the live non-subagent agent and switch it to the provider serving `modelId`.
  * Exported so a unit test can exercise it without the TUI.
  */
-export async function switchToModel(channel, modelId) {
-  if (channel === undefined || typeof channel.listModels !== 'function') return false
-  const models = await channel.listModels()
-  const hit = models.find((model) => model.id === modelId)
-  if (hit === undefined) return false
-  return channel.switchModel(hit.provider, hit.id)
-}
-
-/** Fire-and-forget pre-warm so a broken internal path shows up in the log. */
-function prewarm() {
-  loadRegistry().catch((error) => {
-    console.warn(`[dsh-model-hotkeys] channel registry unavailable: ${error.message}`)
-  })
+export async function switchToModel(ctx, modelId) {
+  const agent = ctx.agents.list().find((a) => a.session?.header?.parentSession === undefined && a.model)
+  if (!agent || typeof agent.model.select !== 'function') return false
+  const current = agent.model.current?.()
+  for (const provider of ctx.llm.listProviders()) {
+    let models
+    try {
+      models = await ctx.llm.listModels(provider.id)
+    } catch {
+      continue
+    }
+    if (!models.some((m) => m.id === modelId)) continue
+    agent.model.select({
+      provider: provider.id,
+      model: modelId,
+      ...(current?.reasoningEffort ? { reasoningEffort: current.reasoningEffort } : {}),
+    })
+    return true
+  }
+  return false
 }
 
 export function apply(ctx) {
-  prewarm()
   for (const [digit, modelId, label] of ROUTES) {
     ctx.effect(() =>
       ctx.tuiShortcuts.register(
         `ctrl+alt+${digit}`,
         {
           description: `Model: ${label}`,
-          handler: async () => {
-            const { getRegisteredTuiChannel } = await loadRegistry()
-            const channel = getRegisteredTuiChannel(ctx)
-            await switchToModel(channel, modelId)
-          },
+          handler: () => switchToModel(ctx, modelId),
         },
         ctx,
       ),
