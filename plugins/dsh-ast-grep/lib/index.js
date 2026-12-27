@@ -6,14 +6,18 @@
  * Ops: search (pattern + optional lang/glob/path, JSON output) and rewrite
  * (pattern -> rewrite; apply:false previews the match count, default applies
  * with -U update-all). One language per call; $NAME captures are ast-grep's.
+ * Subprocess runs through ctx.subprocess (scrubbed env) and ctx.sandbox.confine
+ * under the session file-sandbox policy, so rewrites stay inside the sandbox.
  */
 
-import { spawn } from 'node:child_process'
 import { existsSync } from 'node:fs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'dsh-ast-grep'
-export const inject = ['tools']
+export const inject = ['tools', 'subprocess']
+
+const MAX_STDOUT = 8 * 1024 * 1024
+const MAX_STDERR = 256 * 1024
 
 /**
  * Resolve the ast-grep binary. Use the canonical name 'ast-grep' (the 'sg'
@@ -32,36 +36,81 @@ function resolveSg() {
   return 'ast-grep'
 }
 
-function runSg(args, timeoutMs) {
-  return new Promise(function (resolve, reject) {
-    const proc = spawn(resolveSg(), args, { stdio: ['pipe', 'pipe', 'pipe'] })
-    let out = ''
-    let errOut = ''
-    proc.stdout.on('data', function (d) { out += String(d) })
-    proc.stderr.on('data', function (d) { errOut += String(d) })
-    const timer = setTimeout(function () {
-      try { proc.kill('SIGKILL') } catch (e) { /* ignore */ }
-      reject(new Error('ast-grep timed out'))
-    }, timeoutMs || 60000)
-    proc.on('error', function (e) { clearTimeout(timer); reject(e) })
-    proc.on('exit', function (code) { clearTimeout(timer); resolve({ code: code, out: out, err: errOut }) })
+function sessionCwd(exec) {
+  const cwd = exec?.agent?.session?.header?.cwd
+  return typeof cwd === 'string' && cwd !== '' ? cwd : process.cwd()
+}
+
+function sandboxPolicyFor(ctx, exec) {
+  const sp = ctx.get?.('sandboxPolicy') ?? ctx.sandboxPolicy
+  if (sp && typeof sp.resolve === 'function') {
+    return sp.resolve(exec?.agent ? { session: exec.agent.session } : {})
+  }
+  return { mode: 'workspace-write', workspaceRoot: sessionCwd(exec) }
+}
+
+async function runSg(ctx, args, timeoutMs, cwd, policy, signal) {
+  let bin = resolveSg()
+  if (typeof ctx.subprocess.resolveExecutable === 'function') {
+    try { bin = await ctx.subprocess.resolveExecutable(bin) } catch (e) { /* provider PATH fallback */ }
+  }
+  let argv = [bin, ...args]
+  if (policy.mode !== 'danger-full-access') {
+    const sandbox = ctx.get?.('sandbox') ?? ctx.sandbox
+    if (!sandbox || typeof sandbox.confine !== 'function') {
+      throw new Error('ast_grep: sandbox service unavailable for confined mode "' + policy.mode + '"')
+    }
+    const confined = await sandbox.confine(argv, { ...policy, mode: policy.mode }, signal)
+    argv = confined.argv
+  }
+
+  const handle = ctx.subprocess.spawn({
+    argv,
+    cwd,
+    stdio: {
+      stdin: 'ignore',
+      stdout: { maxBytes: MAX_STDOUT },
+      stderr: { maxBytes: MAX_STDERR },
+    },
+    graceMs: 5000,
+    signal,
   })
+
+  let timedOut = false
+  const timer = setTimeout(function () {
+    timedOut = true
+    try { handle.terminate() } catch (e) { /* ignore */ }
+  }, timeoutMs || 60000)
+
+  let outcome
+  try {
+    outcome = await handle.done
+  } finally {
+    clearTimeout(timer)
+  }
+  if (timedOut) throw new Error('ast-grep timed out')
+  const out = handle.collected.stdout?.readFrom(0)?.text ?? ''
+  const errOut = handle.collected.stderr?.readFrom(0)?.text ?? ''
+  return { code: outcome.exitCode, out, err: errOut }
 }
 
 function buildArgs(params, extra) {
   const args = extra.slice()
   if (params.lang) args.push('-l', String(params.lang))
   if (params.glob) args.push('-g', String(params.glob))
-  if (params.path) args.push(String(params.path))
+  // '--' separates flags from positional PATHS so a leading '-' path cannot
+  // become an ast-grep CLI option.
+  if (params.path) args.push('--', String(params.path))
   return args
 }
 
-function astGrepTool() {
+function astGrepTool(ctx) {
   return defineTool({
     name: 'ast_grep',
     description: 'Structural code search/rewrite via ast-grep. Use when syntax shape matters (calls, ' +
       'declarations). Ops: search (pattern, optional lang/glob/path), rewrite (pattern -> rewrite; ' +
-      'apply:false previews match count). $NAME captures one node; $$$NAME zero-or-more.',
+      'apply:false previews match count). $NAME captures one node; $$$NAME zero-or-more. ' +
+      'Runs under the session file-sandbox policy.',
     parameters: {
       op: { type: 'string', required: true, description: 'search | rewrite' },
       pattern: { type: 'string', required: true, description: 'AST pattern (e.g. console.log($A)).' },
@@ -81,9 +130,11 @@ function astGrepTool() {
     timeoutMs: 90000,
     async execute(args, exec) {
       const pattern = String(args.pattern)
+      const cwd = sessionCwd(exec)
+      const policy = sandboxPolicyFor(ctx, exec)
       if (args.op === 'search') {
         const sgArgs = buildArgs(args, ['-p', pattern, '--json'])
-        const res = await runSg(sgArgs, args.timeout)
+        const res = await runSg(ctx, sgArgs, args.timeout, cwd, policy, exec?.signal)
         let matches = []
         try { matches = JSON.parse(res.out) } catch (e) { matches = [] }
         if (res.code !== 0 && matches.length === 0) {
@@ -108,7 +159,7 @@ function astGrepTool() {
         const preview = args.apply === false
         if (preview) {
           const sgArgs = buildArgs(args, ['-p', pattern, '--json'])
-          const res = await runSg(sgArgs, args.timeout)
+          const res = await runSg(ctx, sgArgs, args.timeout, cwd, policy, exec?.signal)
           let matches = []
           try { matches = JSON.parse(res.out) } catch (e) { matches = [] }
           return { ok: true, preview: true, count: matches.length,
@@ -118,7 +169,7 @@ function astGrepTool() {
             }) }
         }
         const sgArgs = buildArgs(args, ['run', '-p', pattern, '-r', String(args.rewrite), '-U'])
-        const res = await runSg(sgArgs, args.timeout)
+        const res = await runSg(ctx, sgArgs, args.timeout, cwd, policy, exec?.signal)
         return { ok: res.code === 0, output: (res.out || res.err).slice(0, 800), exitCode: res.code }
       }
       throw new Error('ast_grep: unknown op ' + args.op)
@@ -127,5 +178,5 @@ function astGrepTool() {
 }
 
 export function apply(ctx) {
-  ctx.tools.register(astGrepTool())
+  ctx.tools.register(astGrepTool(ctx))
 }
