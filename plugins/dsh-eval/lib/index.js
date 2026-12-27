@@ -5,19 +5,20 @@
  *
  * Ported from omp's eval tool (plan: docs/howto/agent-deferred.md §2). v1:
  * serial cells only (no parallel(thunks)); line-delimited JSON protocol to the
- * kernel process.
+ * kernel process. Kernels run via ctx.sandbox.confine under the session file
+ * policy and ctx.subprocess (scrubbed env); a policy change restarts the kernel;
+ * a timed-out cell terminates the kernel and resets its namespace.
  */
 
-import { spawn } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 
 export const name = 'dsh-eval'
-export const inject = ['tools']
+export const inject = ['tools', 'subprocess']
 
 const NL = String.fromCharCode(10)
-const KERNELS = new Map() // sessionId -> { proc, type, cwd, pending, buf, nextId }
+const KERNELS = new Map() // sessionId -> { handle, type, cwd, policyKey, sid, pending, buf, nextId }
 
 function kernelScript(file) {
   return fileURLToPath(new URL(file, import.meta.url))
@@ -49,9 +50,8 @@ function isDir(path) {
 }
 
 // The session header can outlive its directory (the checkout was moved or
-// deleted while the session stayed open). spawn(..., { cwd }) then fails with
-// ENOENT naming the executable, and an unhandled child 'error' event kills the
-// whole TUI. Fall back to a directory that still exists.
+// deleted while the session stayed open). Spawn with a missing cwd fails with
+// ENOENT, so fall back to a directory that still exists.
 function fallbackCwd() {
   const home = process.env.HOME
   if (isDir(home)) return home
@@ -66,30 +66,68 @@ function resolveCwd(cwd) {
   return isDir(cwd) ? cwd : fallbackCwd()
 }
 
-function spawnKernel(type, cwd) {
-  const safeCwd = resolveCwd(cwd)
-  if (type === 'python') {
-    return spawn('python3', [kernelScript('kernel.py')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: safeCwd })
-  }
-  return spawn(resolveBun(), ['run', kernelScript('kernel.js')], { stdio: ['pipe', 'pipe', 'pipe'], cwd: safeCwd })
-}
-
 function sessionCwd(exec) {
-  const header = exec && exec.agent && exec.agent.session && exec.agent.session.header
+  const header = exec?.agent?.session?.header
   return resolveCwd(header && header.cwd)
 }
 
 function sessionId(exec) {
-  const sid = exec && exec.agent && exec.agent.session && exec.agent.session.id
-  return sid || 'default'
+  return exec?.agent?.session?.id || 'default'
+}
+
+function sandboxPolicyFor(ctx, exec) {
+  const sp = ctx.get?.('sandboxPolicy') ?? ctx.sandboxPolicy
+  if (sp && typeof sp.resolve === 'function') {
+    return sp.resolve(exec?.agent ? { session: exec.agent.session } : {})
+  }
+  return { mode: 'workspace-write', workspaceRoot: sessionCwd(exec) }
+}
+
+function policyKeyOf(policy) {
+  return JSON.stringify([policy.mode, policy.workspaceRoot, policy.sessionId || null])
+}
+
+async function spawnKernel(ctx, type, cwd, policy, signal) {
+  const safeCwd = resolveCwd(cwd)
+  let bin = type === 'python' ? 'python3' : resolveBun()
+  if (typeof ctx.subprocess.resolveExecutable === 'function') {
+    try { bin = await ctx.subprocess.resolveExecutable(bin) } catch (e) { /* provider PATH lookup fallback */ }
+  }
+  const script = type === 'python' ? kernelScript('kernel.py') : kernelScript('kernel.js')
+  const baseArgv = type === 'python' ? [bin, script] : [bin, 'run', script]
+  let argv = baseArgv
+  if (policy.mode !== 'danger-full-access') {
+    const sandbox = ctx.get?.('sandbox') ?? ctx.sandbox
+    if (!sandbox || typeof sandbox.confine !== 'function') {
+      throw new Error('eval: sandbox service unavailable for confined mode "' + policy.mode + '"')
+    }
+    const confined = await sandbox.confine(baseArgv, { ...policy, mode: policy.mode }, signal)
+    argv = confined.argv
+  }
+  const handle = ctx.subprocess.spawn({
+    argv,
+    cwd: safeCwd,
+    stdio: { stdin: 'pipe', stdout: 'pipe', stderr: 'pipe' },
+    graceMs: 3000,
+    signal,
+  })
+  // Drain stderr so a verbose child never blocks on a full pipe buffer.
+  if (handle.stderr) handle.stderr.resume()
+  return handle
+}
+
+function failPending(k, err) {
+  k.pending.forEach(function (p) { p.reject(err) })
+  k.pending.clear()
 }
 
 function killKernel(sid) {
   const k = KERNELS.get(sid)
   if (!k) return
-  try { k.proc.kill('SIGKILL') } catch (e) { /* ignore */ }
-  try { k.proc.stdin.end() } catch (e) { /* ignore */ }
   KERNELS.delete(sid)
+  try { k.handle.stdin?.end() } catch (e) { /* ignore */ }
+  try { k.handle.terminate() } catch (e) { /* ignore */ }
+  failPending(k, new Error('eval: kernel terminated (state reset)'))
 }
 
 function drain(k) {
@@ -112,36 +150,36 @@ function drain(k) {
   }
 }
 
-function ensureKernel(type, cwd, sid) {
+async function ensureKernel(ctx, type, cwd, sid, policy, signal) {
+  const key = policyKeyOf(policy)
   let k = KERNELS.get(sid)
-  if (k && k.type !== type) {
+  if (k && (k.type !== type || k.policyKey !== key)) {
     killKernel(sid)
     k = null
   }
   if (!k) {
-    const proc = spawnKernel(type, cwd)
-    k = { proc: proc, type: type, cwd: cwd, pending: new Map(), buf: '', nextId: 0 }
-    proc.stdout.on('data', function (d) {
+    const handle = await spawnKernel(ctx, type, cwd, policy, signal)
+    k = { sid, handle, type, cwd, policyKey: key, pending: new Map(), buf: '', nextId: 0 }
+    handle.stdout.on('data', function (d) {
       k.buf += String(d)
       drain(k)
     })
-    proc.on('error', function (err) {
-      const e = new Error('eval kernel failed: ' + String((err && err.message) || err))
-      k.pending.forEach(function (p) { p.reject(e) })
-      k.pending.clear()
-      if (KERNELS.get(sid) === k) KERNELS.delete(sid)
-    })
-    if (proc.stdin) {
-      // EPIPE on a kernel that died between calls is reported through the
-      // process error/exit paths; without a listener it is an unhandled event.
-      proc.stdin.on('error', function () { /* handled by pending rejection */ })
+    if (handle.stdin) {
+      // EPIPE on a kernel that died between calls is reported via handle.done;
+      // an unhandled 'error' on stdin would crash the host process.
+      handle.stdin.on('error', function () { /* handled by pending rejection */ })
     }
-    proc.on('exit', function () {
-      const err = new Error('eval kernel exited (state lost); next call restarts it')
-      k.pending.forEach(function (p) { p.reject(err) })
-      k.pending.clear()
-      if (KERNELS.get(sid) === k) KERNELS.delete(sid)
-    })
+    handle.done.then(
+      function () {
+        failPending(k, new Error('eval kernel exited (state lost); next call restarts it'))
+        if (KERNELS.get(sid) === k) KERNELS.delete(sid)
+      },
+      function (err) {
+        const e = new Error('eval kernel failed: ' + String((err && err.message) || err))
+        failPending(k, e)
+        if (KERNELS.get(sid) === k) KERNELS.delete(sid)
+      },
+    )
     KERNELS.set(sid, k)
   }
   return k
@@ -156,7 +194,12 @@ function runCode(k, code, reset, timeoutMs) {
     const timer = setTimeout(function () {
       if (self.pending.has(id)) {
         self.pending.delete(id)
-        reject(new Error('eval: kernel timed out after ' + timeoutMs + 'ms'))
+        // Terminate the managed range so a hung loop never survives outside the
+        // sandbox/cgroup, and drop the kernel so next call starts a clean one.
+        try { self.handle.terminate() } catch (e) { /* ignore */ }
+        failPending(self, new Error('eval: kernel timed out and was terminated; namespace reset'))
+        if (KERNELS.get(self.sid) === self) KERNELS.delete(self.sid)
+        reject(new Error('eval: kernel timed out after ' + timeoutMs + 'ms (kernel terminated; namespace reset)'))
       }
     }, timeoutMs)
     self.pending.set(id, {
@@ -164,7 +207,7 @@ function runCode(k, code, reset, timeoutMs) {
       reject: function (e) { clearTimeout(timer); reject(e) },
     })
     try {
-      self.proc.stdin.write(payload + NL)
+      self.handle.stdin.write(payload + NL)
     } catch (e) {
       self.pending.delete(id)
       clearTimeout(timer)
@@ -173,12 +216,13 @@ function runCode(k, code, reset, timeoutMs) {
   })
 }
 
-function evalTool() {
+function evalTool(ctx) {
   return defineTool({
     name: 'eval',
-    description: 'Run code in a persistent kernel. State survives across calls and subagents. ' +
-      'Work incrementally: imports, define, test, use — each its own call. Use reset to clear ' +
-      'the namespace. A crashed kernel restarts clean on the next call. v1: serial cells only.',
+    description: 'Run code in a persistent kernel under the session file-sandbox policy. State survives ' +
+      'across calls in the same sandbox policy; switching sandbox mode restarts the kernel cleanly. ' +
+      'Use reset to clear the namespace. A crashed or timed-out kernel is killed and restarts clean on ' +
+      'the next call (timeout also resets namespace). v1: serial cells only.',
     parameters: {
       kernel: { type: 'string', description: 'python (default) or bun.' },
       code: { type: 'string', required: true, description: 'Code to execute in the persistent namespace.' },
@@ -197,7 +241,8 @@ function evalTool() {
       const type = args.kernel === 'bun' ? 'bun' : 'python'
       const sid = sessionId(exec)
       const cwd = sessionCwd(exec)
-      const k = ensureKernel(type, cwd, sid)
+      const policy = sandboxPolicyFor(ctx, exec)
+      const k = await ensureKernel(ctx, type, cwd, sid, policy, exec?.signal)
       const resp = await runCode(k, args.code, args.reset, args.timeout || 60000)
       return { ok: resp.ok, stdout: resp.stdout || '', error: resp.error || null }
     },
@@ -205,10 +250,10 @@ function evalTool() {
 }
 
 export function apply(ctx) {
-  ctx.tools.register(evalTool())
+  ctx.tools.register(evalTool(ctx))
   ctx.effect(function () {
     return function () {
-      KERNELS.forEach(function (k, sid) { killKernel(sid) })
+      Array.from(KERNELS.keys()).forEach(function (sid) { killKernel(sid) })
     }
   }, name + ': shutdown')
 }
