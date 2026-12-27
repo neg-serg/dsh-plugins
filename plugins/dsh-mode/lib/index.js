@@ -8,11 +8,10 @@
  *             (off | low | high | max | auto — auto clears the saved level back
  *             to the adapter default).
  *
- * The defaults live in the `agent-presets` and `agent-default-model` settings
- * namespaces (~/.dsh/settings.yaml). The settings document is hot-reloaded,
- * so a change applies to the next created session without a dsh restart;
- * running sessions keep the preset they were composed from (a session's
- * preset is fixed once it has started).
+ * Defaults are written through `ctx.settings` to the volatile fields of the
+ * enabled preset-registry row (`selectedDefault`) and `agent-default-model`
+ * (profile patch, hot-applied). A change applies to new sessions; a started
+ * session keeps the preset it was composed from.
  */
 
 /** Cordis plugin name — must match the patch row / package name. */
@@ -21,13 +20,19 @@ export const name = 'dsh-mode'
 /** Required services: slash-command registry, settings store, preset roster, default model. */
 export const inject = ['commands', 'settings', 'agentPresets', 'agentDefaultModel']
 
-/**
- * Settings namespace the agent-presets service registers. dsh 0.1.5-rc.1
- * dropped the `settingsNamespace()` helper (and @deepseek-ai/dsh-settings'
- * other exports besides the service class): a namespace is now the bare
- * string, and section registration goes through ctx.settings.installSection.
- */
-const SETTINGS_NS = 'agent-presets'
+/** Entry id of the enabled registry row (dsh-tui renames it to dsh-tui-agent-preset-registry). */
+function presetRegistryRowId(ctx) {
+  const row = ctx.loader.entries().find(
+    (e) => e.options?.name === '@deepseek-ai/dsh-agent-preset-registry' && !e.disabled,
+  )
+  if (!row) throw new Error('agent-preset-registry row not found in profile')
+  return row.options.id
+}
+
+/** Persist the registry default through its volatile config field (dsh 0.4 settings API). */
+async function setDefaultPreset(ctx, presetId) {
+  await ctx.settings.update(presetRegistryRowId(ctx), { selectedDefault: presetId })
+}
 
 /** One line per preset; marks the current default and broken presets. */
 function renderPresets(presets, current) {
@@ -53,10 +58,10 @@ async function setFastDefault(ctx, presetId, effort, effortLabel) {
   const presets = await ctx.agentPresets.list()
   const target = presets.find((p) => p.id === presetId && p.broken === undefined)
   if (target === undefined) {
-    const current = ctx.settings.get(SETTINGS_NS)?.default
+    const current = ctx.agentPresets.defaultId
     return { kind: 'error', text: `no preset «${presetId}».\n\n${listText(presets, current)}` }
   }
-  await ctx.settings.update(SETTINGS_NS, { default: presetId })
+  await setDefaultPreset(ctx, presetId)
   const model = ctx.agentDefaultModel.currentSelection()
   await ctx.agentDefaultModel.saveSelection({
     provider: model.provider,
@@ -77,7 +82,7 @@ export function apply(ctx) {
     input: { hint: '[id]' },
     handler: async ({ rawInput }) => {
       const id = rawInput.trim()
-      const current = ctx.settings.get(SETTINGS_NS)?.default
+      const current = ctx.agentPresets.defaultId
       const presets = await ctx.agentPresets.list()
       if (id === '') {
         return { kind: 'success', text: listText(presets, current) }
@@ -86,7 +91,7 @@ export function apply(ctx) {
       if (target === undefined) {
         return { kind: 'error', text: `no preset «${id}».\n\n${listText(presets, current)}` }
       }
-      await ctx.settings.update(SETTINGS_NS, { default: id })
+      await setDefaultPreset(ctx, id)
       const note = target.name !== undefined ? ` (${target.name})` : ''
       return {
         kind: 'success',
