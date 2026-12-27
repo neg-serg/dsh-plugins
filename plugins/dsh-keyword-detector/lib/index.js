@@ -25,15 +25,21 @@ const DEFAULT_RULES = [
   { pattern: /(сначала план|план перед кодом|сначала подумай)/i, hint: 'Сначала составь план (plan-before-code), потом код — не начинай править вслепую.' },
   { pattern: /(делегируй|субагент|параллельно)/i, hint: 'Делегируй независимые куски субагентам (delegate-task.md) и продолжай свою работу параллельно.' },
   { pattern: /(проверь факты|проверь.*(репо|состояние)|evidence)/i, hint: 'Проверяй факты по репозиторию/документам перед утверждениями (evidence-first).' },
-  { pattern: /(переключи|режим|mode)/i, hint: 'Уточни режим работы и следуй ему до явной смены.' },
+  // ASCII lookarounds for `mode`: \b is ASCII-only in JS (breaks on Cyrillic),
+  // and a bare `mode` without boundaries matches the substring in `model`.
+  { pattern: /(переключи|режим|(?<![A-Za-z0-9_])mode(?![A-Za-z0-9_]))/i, hint: 'Уточни режим работы и следуй ему до явной смены.' },
 ]
 
+// Only the human's own messages: DSH relays agent reports (`agent-message`),
+// plugin notices (`plugin:*`), subagent notices and skill catalogs with role
+// `user` too. Matching those turns other agents' text into user directives.
 function lastUserText(messages) {
   const list = Array.isArray(messages) ? messages : []
   for (let i = list.length - 1; i >= 0; i -= 1) {
     const m = list[i]
     const role = m?.role ?? m?.type ?? ''
     if (role !== 'user' && role !== 'user-message') continue
+    if (m?.source?.kind !== 'user' && m?.source?.kind !== 'user-question-reply') continue
     const text = m?.content
     if (typeof text === 'string' && text.trim() !== '') return text
     if (Array.isArray(text)) {
